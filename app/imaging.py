@@ -13,6 +13,11 @@ from .geometry import VALID_ROTATIONS
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
+
+class PngDecodeError(ValueError):
+    """PNG 不完整、损坏或无法解码。"""
+
+
 _CW_TO_PIL = {
     0: None,
     90: Image.Transpose.ROTATE_270,   # 顺时针 90 = 逆时针 270
@@ -22,16 +27,24 @@ _CW_TO_PIL = {
 
 
 def inspect_png(png_bytes: bytes) -> tuple[int, int]:
-    """校验是否为合法 PNG，返回 (width, height)。"""
+    """校验是否为合法 PNG，返回 (width, height)。
+
+    只有 PNG 签名、CRC 校验（verify）以及完整像素解码都通过，
+    才算“完整落盘且可解码”。仅校验签名或 IHDR 不足以防半张图。
+    """
     if not png_bytes.startswith(_PNG_MAGIC):
-        raise ValueError("上传文件不是 PNG（魔数不匹配）")
+        raise PngDecodeError("上传文件不是 PNG（魔数不匹配）")
     try:
         with Image.open(io.BytesIO(png_bytes)) as im:
-            im.verify()
+            im.verify()          # 逐块校验长度与 CRC
         with Image.open(io.BytesIO(png_bytes)) as im:
-            return im.width, im.height
+            im.load()            # 真正解码所有 IDAT 像素
+            width, height = im.width, im.height
     except Exception as exc:  # PIL 的各类解码错误统一转成 ValueError
-        raise ValueError(f"PNG 无法解析: {exc}") from exc
+        raise PngDecodeError(f"PNG 无法完整解码: {exc}") from exc
+    if width <= 0 or height <= 0:
+        raise PngDecodeError(f"PNG 尺寸非法: {width}x{height}")
+    return width, height
 
 
 def upright_image(png_bytes: bytes, rotation: int) -> Image.Image:

@@ -8,7 +8,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Path as PathParam, Uploa
 from fastapi.responses import JSONResponse, Response
 
 from . import imaging
-from .db import CoverageError, Database
+from .db import CoverageError, Database, StorageError
 from .geometry import GeometryError, ImageFootprint, Rect
 from .schemas import AnnotationOut, GroupOut, RectIn, RectOut, SectionCreate
 
@@ -47,8 +47,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         return JSONResponse(
             status_code=422,
             content={
-                "detail": "存在无法由单张现用图盖全的圈注",
+                "detail": exc.detail,
                 "annotation_nos": exc.annotation_nos,
+                # 取图 / 登记场景：这些圈注当下没有可用图片能盖全
+                "missing_annotation_nos": exc.annotation_nos,
             },
         )
 
@@ -60,7 +62,11 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
     @app.get("/health", tags=["meta"])
     def health():
-        return {"status": "ok", "data_dir": str(db.data_dir)}
+        return {
+            "status": "ok",
+            "data_dir": str(db.data_dir),
+            "storage_reconcile": db.reconcile_report,
+        }
 
     # ---------- 薄片 ----------
 
@@ -137,20 +143,25 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
         png_bytes = await file.read()
         try:
-            width, height = imaging.inspect_png(png_bytes)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-        try:
             result = db.add_image(
-                group_id, png_bytes, x0=x0, y0=y0, scale=scale,
-                rotation=rotation, width_px=width, height_px=height,
+                group_id, png_bytes, x0=x0, y0=y0, scale=scale, rotation=rotation,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except imaging.PngDecodeError as exc:
+            # 上传内容不是完整可解码的 PNG
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except StorageError as exc:
+            # 写盘或落库失败：没有入库，也不该出现在图片列表里
+            raise HTTPException(
+                status_code=503,
+                detail=f"图片未能完整落盘，未入库: {exc}",
+            ) from exc
         except ValueError as exc:
+            # 已退役图组不能再加图等
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+        width, height = result["width_px"], result["height_px"]
         footprint = ImageFootprint(
             x0=x0, y0=y0, scale=scale, rotation=rotation,
             width_px=width, height_px=height,
@@ -214,18 +225,54 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         section_id: str = PathParam(...),
         annotation_no: str = PathParam(..., description="讲义圈注号"),
     ):
-        try:
-            anno, footprint, image_row, window = db.resolve_crop(section_id, annotation_no)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        # 选中的图片可能在"选中→读取"之间损坏/被删：标记 broken 后重新
+        # 在剩余可用图片里按分辨率重选，直到没有可用图才报缺图圈注号。
+        last_error: Exception | None = None
+        for _ in range(8):
+            try:
+                anno, footprint, image_row, window = db.resolve_crop(
+                    section_id, annotation_no
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except CoverageError as exc:
+                # 422 + annotation_nos，说明哪个圈注缺可用图
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "detail": exc.detail,
+                        "annotation_nos": exc.annotation_nos,
+                        "missing_annotation_nos": exc.annotation_nos,
+                    },
+                    headers={"X-Annotation-No": annotation_no},
+                )
+            except RuntimeError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        png_path = db.image_path(section_id, image_row["group_id"], image_row["image_id"])
-        if not png_path.exists():
-            raise HTTPException(status_code=500, detail=f"图片文件丢失: {png_path.name}")
-        png_bytes = png_path.read_bytes()
-        crop_bytes = imaging.crop_png(png_bytes, image_row["rotation"], window)
+            png_path = db.image_path(
+                section_id, image_row["group_id"], image_row["image_id"]
+            )
+            try:
+                png_bytes = png_path.read_bytes()
+                crop_bytes = imaging.crop_png(
+                    png_bytes, image_row["rotation"], window
+                )
+                last_error = None
+                break
+            except (OSError, ValueError) as exc:
+                last_error = exc
+                db.mark_image_broken(image_row["image_id"])
+        if last_error is not None:
+            # 连续重选后仍失败（同一张图反复被选中）：不返回 500 崩栈
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "detail": f"圈注 {annotation_no} 的命中图片已损坏，请重新取图或补传",
+                    "annotation_nos": [annotation_no],
+                    "missing_annotation_nos": [annotation_no],
+                },
+                headers={"X-Annotation-No": annotation_no},
+            )
 
         rect = footprint.rect
         headers = {
